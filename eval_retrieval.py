@@ -1,111 +1,147 @@
 import math
 import statistics
 import time
-
+from retrieval import build_aider_retriever
 from langchain_community.retrievers import BM25Retriever
 from langchain_classic.retrievers import EnsembleRetriever
 from tokenization import bm25_preprocess
 
 
-def evaluate_retrieval(chunked_documents, vector_store, rerank):
+def evaluate_retrieval(chunked_documents, vector_store, rerank , aider_index=None):
     K = 5
 
     # Test queries and their expected source files
         
+    
     queries = [
         {
-            "input": "Where is the main Signer class implemented?",
-            "expected_sources": ["src/itsdangerous/signer.py"]
+            "input": "Where is the Session class implemented?",
+            "expected_sources": ["src/requests/sessions.py"]
         },
         {
-            "input": "How does ItsDangerous generate HMAC signatures?",
-            "expected_sources": ["src/itsdangerous/signer.py"]
+            "input": "How does a Session prepare a request before sending it?",
+            "expected_sources": [
+                "src/requests/sessions.py",
+                "src/requests/models.py"
+            ]
         },
         {
-            "input": "How are signing keys derived from secret keys and salts?",
-            "expected_sources": ["src/itsdangerous/signer.py"]
+            "input": "How does a Session combine request-specific settings with session defaults?",
+            "expected_sources": ["src/requests/sessions.py"]
         },
         {
-            "input": "How does Signer create and verify signatures?",
-            "expected_sources": ["src/itsdangerous/signer.py"]
+            "input": "How does Requests follow redirects and enforce the redirect limit?",
+            "expected_sources": [
+                "src/requests/sessions.py",
+                "src/requests/exceptions.py"
+            ]
         },
         {
-            "input": "How does ItsDangerous support secret key rotation?",
-            "expected_sources": ["src/itsdangerous/signer.py", "src/itsdangerous/serializer.py"]
+            "input": "How does a Session select the HTTP adapter for a URL?",
+            "expected_sources": [
+                "src/requests/sessions.py",
+                "src/requests/adapters.py"
+            ]
         },
         {
-            "input": "How does Serializer serialize and sign arbitrary Python objects?",
-            "expected_sources": ["src/itsdangerous/serializer.py"]
+            "input": "How does HTTPAdapter send a PreparedRequest using urllib3?",
+            "expected_sources": [
+                "src/requests/adapters.py",
+                "src/requests/models.py"
+            ]
         },
         {
-            "input": "How does Serializer verify signatures and deserialize payloads?",
-            "expected_sources": ["src/itsdangerous/serializer.py", "src/itsdangerous/signer.py"]
+            "input": "How does Requests reuse HTTP connections across multiple requests?",
+            "expected_sources": [
+                "src/requests/adapters.py",
+                "src/requests/sessions.py"
+            ]
         },
         {
-            "input": "How are serialized payloads converted into bytes?",
-            "expected_sources": ["src/itsdangerous/serializer.py", "src/itsdangerous/encoding.py"]
+            "input": "How does Requests verify TLS certificates and configure client certificates?",
+            "expected_sources": ["src/requests/adapters.py"]
         },
         {
-            "input": "How does ItsDangerous handle invalid payloads and signatures?",
-            "expected_sources": ["src/itsdangerous/exc.py", "src/itsdangerous/serializer.py"]
+            "input": "How is a Request converted into a PreparedRequest?",
+            "expected_sources": ["src/requests/models.py"]
         },
         {
-            "input": "How does TimestampSigner attach timestamps to signatures?",
-            "expected_sources": ["src/itsdangerous/timed.py"]
+            "input": "How are query parameters encoded into a request URL?",
+            "expected_sources": ["src/requests/models.py"]
         },
         {
-            "input": "How does ItsDangerous validate signature expiration using max_age?",
-            "expected_sources": ["src/itsdangerous/timed.py", "src/itsdangerous/exc.py"]
+            "input": "How does Requests construct multipart request bodies for file uploads?",
+            "expected_sources": ["src/requests/models.py"]
         },
         {
-            "input": "How does TimedSerializer use TimestampSigner?",
-            "expected_sources": ["src/itsdangerous/timed.py", "src/itsdangerous/serializer.py"]
+            "input": "How does a Response expose raw content, decoded text and JSON?",
+            "expected_sources": ["src/requests/models.py"]
         },
         {
-            "input": "How does URLSafeSerializer encode and decode serialized data?",
-            "expected_sources": ["src/itsdangerous/url_safe.py", "src/itsdangerous/encoding.py"]
+            "input": "How does HTTPBasicAuth generate the Authorization header?",
+            "expected_sources": ["src/requests/auth.py"]
         },
         {
-            "input": "How does ItsDangerous compress data before URL-safe encoding?",
-            "expected_sources": ["src/itsdangerous/url_safe.py"]
+            "input": "How does HTTPDigestAuth handle authentication challenges and nonce counts?",
+            "expected_sources": ["src/requests/auth.py"]
         },
         {
-            "input": "How does URLSafeTimedSerializer combine URL-safe serialization with expiration?",
-            "expected_sources": ["src/itsdangerous/url_safe.py", "src/itsdangerous/timed.py"]
+            "input": "How are cookies extracted from responses and persisted in a Session?",
+            "expected_sources": [
+                "src/requests/cookies.py",
+                "src/requests/sessions.py"
+            ]
         },
         {
-            "input": "Signer",
-            "expected_sources": ["src/itsdangerous/signer.py"]
+            "input": "How does RequestsCookieJar provide a dictionary-like interface?",
+            "expected_sources": ["src/requests/cookies.py"]
         },
         {
-            "input": "Serializer",
-            "expected_sources": ["src/itsdangerous/serializer.py"]
+            "input": "How are HTTP header names handled without case sensitivity?",
+            "expected_sources": [
+                "src/requests/structures.py",
+                "src/requests/models.py"
+            ]
         },
         {
-            "input": "TimestampSigner",
-            "expected_sources": ["src/itsdangerous/timed.py"]
+            "input": "How do the top-level requests.get and requests.post functions use Session?",
+            "expected_sources": [
+                "src/requests/api.py",
+                "src/requests/sessions.py"
+            ]
         },
         {
-            "input": "URLSafeSerializer",
-            "expected_sources": ["src/itsdangerous/url_safe.py"]
+            "input": "Where are RequestException, InvalidURL and InvalidHeader defined?",
+            "expected_sources": ["src/requests/exceptions.py"]
         },
         {
-            "input": "SignatureExpired",
-            "expected_sources": ["src/itsdangerous/exc.py"]
+            "input": "How are response hooks registered and dispatched?",
+            "expected_sources": [
+                "src/requests/hooks.py",
+                "src/requests/models.py",
+                "src/requests/sessions.py"
+            ]
         },
         {
-            "input": "HMACAlgorithm",
-            "expected_sources": ["src/itsdangerous/signer.py"]
+            "input": "How does Requests resolve proxy settings from environment variables?",
+            "expected_sources": [
+                "src/requests/utils.py",
+                "src/requests/sessions.py"
+            ]
         },
         {
-            "input": "base64_decode",
-            "expected_sources": ["src/itsdangerous/encoding.py"]
+            "input": "How does Requests normalize and requote URLs before sending them?",
+            "expected_sources": [
+                "src/requests/utils.py",
+                "src/requests/models.py"
+            ]
         },
         {
-            "input": "TimedSerializer",
-            "expected_sources": ["src/itsdangerous/timed.py"]
+            "input": "Where is the HTTP status-code lookup table defined?",
+            "expected_sources": ["src/requests/status_codes.py"]
         }
     ]
+
 
 
     def normalize_source(source):
@@ -136,8 +172,18 @@ def evaluate_retrieval(chunked_documents, vector_store, rerank):
         ("Chroma", chroma.invoke),
         ("BM25", bm25.invoke),
         ("Hybrid", hybrid.invoke),
-        ("Hybrid + Reranker", rerank)
+        ("Hybrid + Reranker", rerank),
     ]
+
+    if aider_index is not None:
+        hybrid_aider = build_aider_retriever(
+            hybrid.invoke,
+            chunked_documents,
+            aider_index,
+            k=K,
+        )
+
+        methods.append(("Hybrid + Aider", hybrid_aider))
 
     summaries = {}
     reranker_details = []

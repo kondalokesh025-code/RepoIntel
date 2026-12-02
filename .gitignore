@@ -1,14 +1,22 @@
+
 virenv/
 .venv/
 venv/
+
 __pycache__/
 *.py[cod]
+
 
 .env
 .env.*
 !.env.example
 
+
+.repo_cache/
 chroma_db/
+.deepeval/
+
+
 data/
 datasets/
 .ipynb_checkpoints/
@@ -16,6 +24,16 @@ datasets/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+
 *.log
 *.sqlite3
 *.db
+
+
+debug_structural.py
+test.py
+testt.py
+test_code_graph.py
+review.py
+requirements-current.txt

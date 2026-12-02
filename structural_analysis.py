@@ -1,17 +1,11 @@
-
 from functools import lru_cache
-
 from tree_sitter import Parser, Query, QueryCursor
 from tree_sitter_language_pack import get_language, get_tags_query
-
-from chunking import TREE_SITTER_LANGUAGES
-from language_utils import normalize_language
+from language_utils import normalize_language, TREE_SITTER_LANGUAGES
 
 
 MAX_SOURCE_BYTES = 1_000_000
 SCHEMA_VERSION = 3
-
-PARSER_ALIASES = {"shell": "bash"}
 MAX_DIAGNOSTICS = 50
 
 
@@ -23,13 +17,13 @@ def get_language_object(language):
 @lru_cache(maxsize=None)
 def get_tags_query_object(language):
     query_source = get_tags_query(language)
-    if not query_source:
-        return None
-    return Query(get_language_object(language), query_source)
+    return Query(get_language_object(language), query_source) if query_source else None
 
 
-def extract_tags(content, parser_language, source):
-    source_bytes = content.encode("utf-8")
+def extract_tags(content, parser_language, source, source_bytes=None):
+    if source_bytes is None:
+        source_bytes = content.encode("utf-8")
+
     parser = Parser(get_language_object(parser_language))
     tree = parser.parse(source_bytes)
     query = get_tags_query_object(parser_language)
@@ -37,9 +31,7 @@ def extract_tags(content, parser_language, source):
     if query is None:
         return [], "query_unavailable", tree
 
-    cursor = QueryCursor(query)
-    matches = cursor.matches(tree.root_node)
-
+    matches = QueryCursor(query).matches(tree.root_node)
     tags = []
     seen = set()
 
@@ -59,14 +51,14 @@ def extract_tags(content, parser_language, source):
                     if not (kind_node.start_byte <= node.start_byte and node.end_byte <= kind_node.end_byte):
                         continue
 
-                    name = source_bytes[node.start_byte:node.end_byte].decode("utf-8").strip()
-                    if not name:
-                        continue
-
                     key = (role, kind, node.start_byte, node.end_byte)
                     if key in seen:
                         continue
                     seen.add(key)
+
+                    name = source_bytes[node.start_byte:node.end_byte].decode("utf-8").strip()
+                    if not name:
+                        continue
 
                     tags.append({
                         "id": f"{source}::{role}.{kind}@{node.start_point.row + 1}:{node.start_point.column + 1}",
@@ -87,8 +79,7 @@ def extract_tags(content, parser_language, source):
         return tags, "no_matches", tree
 
     roles = {tag["role"] for tag in tags}
-    status = "ok" if roles == {"definition", "reference"} else "definitions_only" if roles == {"definition"} else "references_only"
-
+    status = "ok" if len(roles) == 2 else "definitions_only" if "definition" in roles else "references_only"
     return tags, status, tree
 
 
@@ -99,10 +90,8 @@ def extract_diagnostics(root):
 
     while stack:
         node = stack.pop()
-
         if node.is_error or node.is_missing:
             total += 1
-
             if len(diagnostics) < MAX_DIAGNOSTICS:
                 diagnostics.append({
                     "type": "missing_node" if node.is_missing else "syntax_error",
@@ -110,7 +99,6 @@ def extract_diagnostics(root):
                     "line": node.start_point.row + 1,
                     "column": node.start_point.column + 1,
                 })
-
         stack.extend(reversed(node.children))
 
     return diagnostics, total
@@ -121,7 +109,7 @@ def extract_file_structure(doc):
     content = doc.page_content
     source = metadata.get("source") or "<unknown>"
     language = normalize_language(metadata.get("language"))
-    parser_language = PARSER_ALIASES.get(language, TREE_SITTER_LANGUAGES.get(language))
+    parser_language = TREE_SITTER_LANGUAGES.get(language)
 
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -139,25 +127,22 @@ def extract_file_structure(doc):
     }
 
     if metadata.get("category") != "code":
-        record["status"] = "skipped_non_code"
-        record["tag_status"] = "skipped_non_code"
+        record["status"] = record["tag_status"] = "skipped_non_code"
         return record
 
     if parser_language is None:
-        record["status"] = "unsupported_language"
-        record["tag_status"] = "unsupported_language"
+        record["status"] = record["tag_status"] = "unsupported_language"
         return record
 
     source_bytes = content.encode("utf-8")
     if len(source_bytes) > MAX_SOURCE_BYTES:
-        record["status"] = "skipped_too_large"
-        record["tag_status"] = "skipped_too_large"
+        record["status"] = record["tag_status"] = "skipped_too_large"
         return record
 
     source_key = f"{source}#cell={metadata['cell_index']}" if metadata.get("cell_index") is not None else source
 
     try:
-        tags, tag_status, tree = extract_tags(content, parser_language, source_key)
+        tags, tag_status, tree = extract_tags(content, parser_language, source_key, source_bytes=source_bytes)
         diagnostics, diagnostic_count = extract_diagnostics(tree.root_node)
 
         record["tags"] = tags
@@ -168,7 +153,6 @@ def extract_file_structure(doc):
         record["diagnostic_count"] = diagnostic_count
         record["diagnostics_truncated"] = diagnostic_count > MAX_DIAGNOSTICS
         record["status"] = "ok_with_diagnostics" if diagnostic_count else "ok"
-
     except Exception as exc:
         record["status"] = "parse_failed"
         record["tag_status"] = "failed"
