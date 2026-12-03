@@ -139,7 +139,7 @@ def render_sidebar():
         st.markdown(f"[View repository on GitHub]({github_url})")
 
         st.divider()
-        st.caption("Local workspace")
+        st.caption("Repository workspace")
 
 
 def render_landing():
@@ -397,6 +397,13 @@ def render_performance(message):
         st.caption(f"Hybrid candidates: {message['hybrid_count']}")
         st.caption(f"Structural candidates: {message['structural_count']}")
         st.caption(f"Selected evidence: {len(message['chunks'])}")
+        st.caption(f"Graph evidence: {message.get('graph_count', 0)}")
+
+        if message.get("graph_relationships"):
+            st.markdown("**Identified relationships**")
+
+            for relation in message["graph_relationships"]:
+                st.text(relation)
 
 
 def render_assistant_details(message, repository):
@@ -472,7 +479,9 @@ def answer_question(query, repository):
                 "retrieval_time": retrieval_time,
                 "first_text_time": first_text_time,
                 "generation_time": generation_time,
-                "total_time": time.perf_counter() - total_start
+                "total_time": time.perf_counter() - total_start, 
+                "graph_count": context.get("graph_count", 0),
+                "graph_relationships": context.get("graph_relationships", []),
             }
 
         except Exception as exc:

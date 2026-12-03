@@ -1,4 +1,5 @@
 import time
+from time import perf_counter 
 from pathlib import Path
 from collections import Counter
 from urllib.parse import urlsplit
@@ -10,6 +11,7 @@ from chunking import chunk_documents
 from embedding import get_embedding_model
 from vector_store import create_vector_store
 from retrieval import build_retrievers
+from code_graph import build_code_graph, graph_summary
 
 from cache import (
     build_processing_fingerprint,
@@ -236,6 +238,15 @@ def prepare_intelligence(repository, status=None, embed_model=None):
     }
 
     report_status(status, "Repository intelligence ready")
+    if status:
+        status("Building repository code graph...")
+
+    start = perf_counter()
+
+    code_graph = build_code_graph(documents)
+    graph_stats = graph_summary(code_graph)
+
+    timings["code_graph"] = perf_counter() - start
 
     return {
         **repository,
@@ -254,8 +265,9 @@ def prepare_intelligence(repository, status=None, embed_model=None):
         "ingestion_stats": ingestion_stats,
         "summary": summary,
         "timings": timings,
-        "warnings": warnings
-    }
+        "warnings": warnings,
+        "code_graph": code_graph,
+        "graph_summary": graph_stats }
 
 
 def process_repository(url, ref=None, status=None, embed_model=None):

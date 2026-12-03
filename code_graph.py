@@ -319,3 +319,149 @@ def graph_summary(graph):
         'unresolved_calls': graph.graph['unresolved_calls'],
         'parse_errors': graph.graph['parse_errors']
     }
+def is_support_file(source):
+    parts = source.lower().split('/')
+    name = parts[-1]
+
+    return (
+        any(p in {'test', 'tests', 'examples', 'docs', 'benchmarks'} for p in parts[:-1])
+        or name.startswith(('test_', 'eval_', 'debug_'))
+        or name.endswith('_test.py')
+    )
+
+
+def find_seed_nodes(graph, chunks, limit=3):
+    by_source = defaultdict(list)
+
+    for node, data in graph.nodes(data=True):
+        if data['kind'] != 'file':
+            by_source[data['source']].append(node)
+
+    seeds = []
+
+    for chunk in chunks:
+        meta = chunk.metadata
+        source = meta.get('source', '').replace('\\', '/')
+        start, end = meta.get('start_line'), meta.get('end_line')
+
+        if meta.get('cell_index') is not None or not isinstance(start, int) or not isinstance(end, int) or not 1 <= start <= end:
+            continue
+
+        matches = []
+
+        for node in by_source.get(source, []):
+            data = graph.nodes[node]
+            a, b = data['start_line'], data['end_line']
+            overlap = min(end, b) - max(start, a) + 1
+
+            if overlap > 0:
+                matches.append((overlap, -(b-a), node))
+
+        if not matches:
+            continue
+
+        node = max(matches)[2]
+
+        if node not in seeds:
+            seeds.append(node)
+
+        if len(seeds) >= limit:
+            break
+
+    return seeds
+
+
+def overview_seed_nodes(graph, entry_points, limit=3):
+    entry_points = {p.replace('\\', '/') for p in entry_points if isinstance(p, str)}
+    candidates = []
+
+    for node, data in graph.nodes(data=True):
+        source = data['source']
+
+        if is_support_file(source):
+            continue
+
+        if data['kind'] not in {'file', 'function', 'method'}:
+            continue
+
+        outgoing = {
+            v for _, v, e in graph.out_edges(node, data=True)
+            if e['relation'] == 'CALLS' and e.get('resolution') == 'resolved'
+        }
+
+        incoming = {
+            u for u, _, e in graph.in_edges(node, data=True)
+            if e['relation'] == 'CALLS' and e.get('resolution') == 'resolved'
+        }
+
+        entry = source in entry_points or source.split('/')[-1] in {'main.py', '__main__.py'}
+
+        score = 3 * len(outgoing) + 2 * len(incoming)
+
+        if entry and (data['name'] == 'main' or bool(outgoing)):
+            score += 20
+
+        if entry and data['kind'] == 'file' and not outgoing:
+            score += 3
+
+        if score:
+            priority = int(entry and (data['name'] == 'main' or bool(outgoing) or data['kind'] == 'file'))
+            candidates.append((priority, score, node))
+
+    seeds, sources = [], set()
+
+    for _, _, node in sorted(candidates, key=lambda x: (-x[0], -x[1], x[2])):
+        source = graph.nodes[node]['source']
+
+        if source not in sources:
+            seeds.append(node)
+            sources.add(source)
+
+        if len(seeds) >= limit:
+            break
+
+    return seeds
+
+
+def expand_graph(graph, seeds, max_depth=2, max_nodes=16, overview=False):
+    from collections import deque
+
+    queue = deque()
+    seen, result = set(), []
+
+    for node in seeds:
+        if node in graph and node not in seen and len(seen) < max_nodes:
+            seen.add(node)
+            queue.append((node, 0))
+
+    while queue:
+        node, depth = queue.popleft()
+        result.append(node)
+
+        if depth >= max_depth:
+            continue
+
+        neighbors = []
+
+        for _, target, edge in graph.out_edges(node, data=True):
+            relation = edge['relation']
+
+            if edge.get('resolution') == 'resolved' and relation in {'CALLS', 'CONTAINS', 'IMPORTS', 'DEFINES'}:
+                priority = {'CALLS': 0, 'CONTAINS': 2, 'IMPORTS': 3, 'DEFINES': 4}[relation]
+                neighbors.append((priority, edge['line'], target))
+
+        for caller, _, edge in graph.in_edges(node, data=True):
+            if edge['relation'] == 'CALLS' and edge.get('resolution') == 'resolved':
+                neighbors.append((1, edge['line'], caller))
+
+        for _, _, target in sorted(neighbors):
+            if len(seen) >= max_nodes:
+                break
+
+            if target in seen or (overview and is_support_file(graph.nodes[target]['source'])):
+                continue
+
+            seen.add(target)
+            queue.append((target, depth + 1))
+
+    return result

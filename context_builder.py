@@ -1,7 +1,9 @@
 import re
 from collections import defaultdict
 from pathlib import PurePosixPath
-
+from collections import Counter
+from langchain_core.documents import Document
+from code_graph import find_seed_nodes, overview_seed_nodes, expand_graph, is_support_file
 
 MAX_CONTEXT_CHUNKS = 7
 MAX_CONTEXT_CHARS = 8500
@@ -265,7 +267,7 @@ def get_repository_context(repository):
     }
 
 
-def build_context(query, repository):
+def build_base_context(query, repository):
     query = query.strip()
 
     if not query:
@@ -291,3 +293,288 @@ def build_context(query, repository):
         "selected_count": len(selected_chunks),
         "context_chars": sum(len(doc.page_content) for doc in selected_chunks)
     }
+def is_overview_question(query, intent):
+    phrases = (
+        "core functionality",
+        "core technology",
+        "core technologies",
+        "technology stack",
+        "tech stack",
+        "main modules",
+        "overall architecture",
+        "repository structure",
+        "execution flow",
+        "overall workflow",
+        "workflow of this repo",
+        "repository workflow",
+        "workflow of the repository",
+        "main modules interact",
+        "important classes and functions",
+        "purpose of this repository",
+        "what does this repository do",
+        "how does this repository work"
+    )
+
+    query = query.lower()
+
+    return intent == "overview" or (
+        intent == "implementation" and
+        any(p in query for p in phrases)
+    )
+
+
+def graph_evidence(graph, nodes, documents, max_chars=1800):
+    by_source = {
+        doc.metadata['source'].replace('\\', '/'): doc
+        for doc in documents
+        if doc.metadata.get('cell_index') is None
+        and doc.metadata.get('source')
+    }
+
+    evidence = []
+
+    for node in nodes:
+        data = graph.nodes[node]
+        doc = by_source.get(data['source'])
+
+        if doc is None:
+            continue
+
+        lines = doc.page_content.splitlines(keepends=True)
+        start, end = data['start_line'], data['end_line']
+
+        if not 1 <= start <= end <= len(lines):
+            continue
+
+        selected, size = [], 0
+
+        for line in lines[start-1:end]:
+            if size + len(line) > max_chars:
+                break
+
+            selected.append(line)
+            size += len(line)
+
+        if not selected or not ''.join(selected).strip():
+            continue
+
+        content = ''.join(selected)
+        offset = sum(map(len, lines[:start-1]))
+        name = data.get('qualified_name', data['name'])
+
+        metadata = {
+            **doc.metadata,
+            'start_line': start,
+            'end_line': start + len(selected)-1,
+            'source_start': offset,
+            'source_end': offset + len(content),
+            'chunker': 'graph',
+            'chunk_index': -1,
+            'symbol_name': name,
+            'context_path': name,
+            'location_scope': 'file',
+            'prefix_length': 0
+        }
+
+        evidence.append(Document(page_content=content, metadata=metadata))
+
+    return evidence
+
+
+def select_graph_context(candidates, max_chunks=7, max_chars=8500, max_graph_chunks=3, max_per_source=3):
+    selected, counts, size, graph_count = [], Counter(), 0, 0
+
+    for doc in candidates:
+        m = doc.metadata
+        source = m.get('source')
+        start, end = m.get('start_line'), m.get('end_line')
+        is_graph = m.get('chunker') == 'graph'
+
+        if is_graph and graph_count >= max_graph_chunks:
+            continue
+
+        if counts[source] >= max_per_source or size + len(doc.page_content) > max_chars:
+            continue
+
+        duplicate = False
+
+        for old in selected:
+            other = old.metadata
+
+            if other.get('source') != source:
+                continue
+
+            a, b = other.get('start_line'), other.get('end_line')
+
+            if doc.page_content == old.page_content:
+                duplicate = True
+
+            elif all(isinstance(x, int) for x in (start, end, a, b)):
+                overlap = min(end, b) - max(start, a) + 1
+
+                if overlap > 0 and overlap >= 0.7 * min(end-start+1, b-a+1):
+                    duplicate = True
+
+        if duplicate:
+            continue
+
+        selected.append(doc)
+        counts[source] += 1
+        size += len(doc.page_content)
+        graph_count += int(is_graph)
+
+        if len(selected) >= max_chunks:
+            break
+
+    return selected
+
+
+def diversify_sources(candidates):
+    groups = {}
+
+    for doc in candidates:
+        source = doc.metadata.get('source')
+        groups.setdefault(source, []).append(doc)
+
+    result = []
+    depth = max((len(group) for group in groups.values()), default=0)
+
+    for i in range(depth):
+        for group in groups.values():
+            if i < len(group):
+                result.append(group[i])
+
+    return result
+
+def get_graph_relationships(graph, chunks, limit=8):
+    locations = {}
+
+    for i, doc in enumerate(chunks, 1):
+        meta = doc.metadata
+        source = meta.get('source', '').replace('\\', '/')
+        start, end = meta.get('start_line'), meta.get('end_line')
+
+        if meta.get('cell_index') is not None:
+            continue
+
+        if isinstance(start, int) and isinstance(end, int):
+            locations.setdefault(source, []).append((start, end, i))
+
+    def find_citation(source, line):
+        for start, end, i in locations.get(source, []):
+            if start <= line <= end:
+                return i
+        return None
+
+    relationships, seen = [], set()
+
+    for u, v, edge in graph.edges(data=True):
+        if edge.get('relation') != 'CALLS' or edge.get('resolution') != 'resolved':
+            continue
+
+        caller = graph.nodes[u]
+        callee = graph.nodes[v]
+
+        caller_id = find_citation(caller['source'], edge['line'])
+        callee_id = find_citation(callee['source'], callee['start_line'])
+
+        if caller_id is None or callee_id is None:
+            continue
+
+        key = (u, v)
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+
+        caller_name = caller.get('qualified_name', caller['name'])
+        callee_name = callee.get('qualified_name', callee['name'])
+
+        relation = (
+            f"[S{caller_id}] {caller['source']}::{caller_name} "
+            f"calls {callee['source']}::{callee_name} "
+            f"[S{callee_id}] at line {edge['line']}"
+        )
+
+        cross_file = caller['source'] != callee['source']
+
+        relationships.append((not cross_file, caller_id, relation))
+
+    relationships.sort()
+
+    return [relation for _, _, relation in relationships[:limit]]
+
+
+def build_context(query, repository):
+    context = build_base_context(query, repository)
+
+    graph = repository.get('code_graph')
+    base_chunks = context['chunks']
+
+    context['graph_count'] = 0
+    context['graph_relationships'] = []
+
+    if graph is None or not graph.number_of_nodes() or context['intent'] == 'configuration':
+        return context
+
+    overview = is_overview_question(query, context['intent'])
+
+    if overview:
+        context['intent'] = 'overview'
+
+        entries = repository['inventory']['summary'].get('entry_point_candidates', [])
+        seeds = overview_seed_nodes(graph, entries)
+
+    else:
+        seeds = find_seed_nodes(graph, base_chunks)
+
+    if not seeds:
+        return context
+
+    nodes = expand_graph(graph, seeds, overview=overview)
+
+    if overview:
+        related = graph_evidence(graph, nodes, repository['documents'])
+
+        readme = [
+            d for d in base_chunks
+            if d.metadata.get('source', '').split('/')[-1].lower().startswith('readme')
+        ]
+
+        candidates = readme[:1] + related + [
+            d for d in base_chunks
+            if not is_support_file(d.metadata.get('source', ''))
+        ]
+
+        candidates = diversify_sources(candidates)
+
+    else:
+        neighbors = [n for n in nodes if n not in seeds]
+
+        related = graph_evidence(
+            graph, neighbors + seeds, repository['documents']
+        )
+
+        candidates = base_chunks[:2] + related + base_chunks[2:]
+
+    selected = select_graph_context(
+        candidates,
+        max_graph_chunks=7 if overview else 3,
+        max_per_source=2 if overview else 3
+    )
+
+    if not selected:
+        return context
+
+    context['chunks'] = selected
+
+    context['graph_count'] = sum(
+        d.metadata.get('chunker') == 'graph' for d in selected
+    )
+
+    context['selected_count'] = len(selected)
+    context['context_chars'] = sum(len(d.page_content) for d in selected)
+    context['graph_relationships'] = get_graph_relationships(graph, selected)
+
+    return context

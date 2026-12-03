@@ -1,6 +1,11 @@
 import base64, fnmatch, os, re, shutil, subprocess, tempfile
 from pathlib import Path
 from langchain_core.documents import Document
+from dotenv import load_dotenv
+
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
 
 
 FILE_MAP = {
